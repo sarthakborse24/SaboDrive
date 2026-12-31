@@ -30,3 +30,6 @@ See README.md for source layout, PowerShell commands, current restrictions and p
 
 ## Build checkpoint
 PyInstaller built dist/SaboDrive/SaboDrive.exe with the self-contained host. The isolated packaged launch created a SaboDrive window. Inno Setup produced dist/SaboDrive-Setup.exe (73,409,296 bytes). Installer execution and installed app behavior remain untested. Binaries are local and ignored by Git.
+
+## Recovery checkpoint
+22 offline tests passed. Schema v2 journals open writes and persists unsaved index changes. Interrupted staging stays local. Recovery saves an exclusive .partial copy. Resuming and deduplicating recheck verified parts without using cache. Verify checks synchronized files. Rename failures leave local titles intact. Test coverage includes simulated process loss, failed writes, concurrent backup mutations and a missing duplicate source. Real power loss, driver and Telegram tests remain outstanding.

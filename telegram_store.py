@@ -94,7 +94,17 @@ class Telegram:
             raise OSError("Remote size mismatch")
         return message.id
 
+    def invalidate(self):
+        self.last_message = None
+
     async def read(self, ch, msg, start, count):
+        try:
+            return await self._read(ch, msg, start, count)
+        except errors.FileReferenceExpiredError:
+            self.invalidate()
+            return await self._read(ch, msg, start, count)
+
+    async def _read(self, ch, msg, start, count):
         peer = types.InputPeerChannel(ch["peer"], ch["token"])
         if self.last_message and self.last_message[:2] == (ch["peer"], msg):
             message = self.last_message[2]

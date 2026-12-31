@@ -216,7 +216,7 @@ class Window(QMainWindow):
         side.addWidget(
             QLabel("  SABODRIVE\n\n  " + ("Telegram" if tg else "LOCAL DEMO"))
         )
-        for name in ["Files", "Transfers", "Channels", "Recycle bin"]:
+        for name in ["Files", "Transfers", "Channels", "Recovery", "Recycle bin"]:
             button(side, name, lambda n=name: self.show_page(n))
         side.addStretch()
         self.letter = QComboBox()
@@ -262,6 +262,10 @@ class Window(QMainWindow):
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda reason: self.showNormal())
         self.tray.show()
+        if self.drive.one("select 1 from nodes where state='interrupted'"):
+            self.notice.setText(
+                "Interrupted writes found. Open Recovery to save partial copies."
+            )
         self.worker = asyncio.create_task(self.work())
 
     def settings_dialog(self):
@@ -364,11 +368,13 @@ class Window(QMainWindow):
                 "Encrypted folder",
                 "Upload",
                 "Download",
+                "Verify",
                 "Rename",
                 "Recycle",
             ],
             "Transfers": ["Pause", "Resume", "Prioritize"],
             "Channels": [],
+            "Recovery": ["Save partial copy"],
             "Recycle bin": ["Restore"],
         }[name]:
             if label == "Encrypted folder" and self.parent_id != "root":
@@ -400,6 +406,11 @@ class Window(QMainWindow):
             headers = ["Name", "Verified bytes", "Total", "Status", "Error"]
             rows = d.db.execute(
                 "select id,name,progress,size,status,error from transfer_queue join nodes using(id) order by priority desc"
+            )
+        elif self.page == "Recovery":
+            headers = ["Name", "Source", "Saved bytes", "Expected bytes"]
+            rows = d.db.execute(
+                "select id,name,coalesce(kind,'Unknown'),size,expected from nodes left join journal using(id) where state='interrupted'"
             )
         elif self.page == "Channels":
             headers = ["Title", "Channel ID"]
@@ -460,6 +471,12 @@ class Window(QMainWindow):
             name, ok = QInputDialog.getText(self, s, "Name")
             if ok:
                 self.launch(self.change(s, i, name))
+        elif i and s == "Save partial copy":
+            folder = QFileDialog.getExistingDirectory(self)
+            if folder:
+                self.launch(self.recover(i, Path(folder)))
+        elif i and s == "Verify":
+            self.launch(self.check_file(i))
         elif i and s == "Download":
             item = self.drive.node(i)
             if item["dir"] or item["state"] != "ready":
@@ -469,6 +486,15 @@ class Window(QMainWindow):
                 self.launch(self.drive.download(i, Path(folder) / item["name"]))
         elif i:
             self.launch(self.change(s, i, ""))
+
+    async def check_file(self, i):
+        self.notice.setText("Checking remote contents without cache…")
+        await self.drive.verify_remote(i)
+        self.notice.setText("Remote parts verified")
+
+    async def recover(self, i, folder):
+        dest = await self.drive.recover_copy(i, folder)
+        self.notice.setText(f"Saved {dest.name}. Verify contents before reimporting.")
 
     async def change(self, s, i, name):
         if not self.allowed():
@@ -512,6 +538,7 @@ class Window(QMainWindow):
             self.refresh()
 
     async def work(self):
+        next_attempt = 0
         while not self.exiting:
             row = self.drive.one(
                 "select id from transfer_queue where status='queued' order by priority desc,rowid limit 1"
@@ -532,10 +559,19 @@ class Window(QMainWindow):
                     )
                 self.refresh()
             else:
-                if self.mount.dirty and self.saved_key:
-                    self.mount.dirty = False
+                now = asyncio.get_running_loop().time()
+                if (
+                    self.saved_key
+                    and now >= next_attempt
+                    and not self.drive.backup_lock.locked()
+                    and self.drive.one("select 1 from revisions where current!=saved")
+                ):
+                    next_attempt = now + 30
                     try:
                         await self.backup()
+                    except FloodWaitError as e:
+                        next_attempt = asyncio.get_running_loop().time() + e.seconds
+                        self.notice.setText(f"Index backup paused for {e.seconds}s")
                     except Exception:
                         self.notice.setText(
                             "Index backup failed. Use Backup now to retry."

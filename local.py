@@ -66,7 +66,7 @@ def database(home):
     pragma synchronous=FULL;
     """)
     version = db.execute("pragma user_version").fetchone()[0]
-    if version > 1:
+    if version > 2:
         raise ValueError("Newer database format")
     if not version:
         db.executescript("""
@@ -84,6 +84,24 @@ def database(home):
         create table cache_blocks(k text primary key,size integer,used real,pinned integer);
         insert into nodes values('root',null,'',1,null,unixepoch(),unixepoch(),null,0,'ready',0,null,null);
         pragma user_version=1;
+        commit;
+        """)
+    if version < 2:
+        db.executescript("""
+        begin;
+        create index parts_range on file_parts(content,start);
+        create index eviction on cache_blocks(pinned,used);
+        create table journal(id text primary key references nodes,kind text,expected integer,started real);
+        create table revisions(id integer primary key check(id=1),current integer,saved integer);
+        insert into revisions values(1,0,0);
+        create trigger new_folder after insert on nodes when new.dir=1 begin
+            update revisions set current=current+1;
+        end;
+        create trigger changed after update of name,parent,deleted,state on nodes
+        when new.state in ('ready','verified') and old.state!='verified' begin
+            update revisions set current=current+1;
+        end;
+        pragma user_version=2;
         commit;
         """)
     return db

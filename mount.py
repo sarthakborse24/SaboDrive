@@ -27,7 +27,6 @@ class Mount:
         self.d = drive
         self.handles = Counter()
         self.proc = None
-        self.dirty = False
         self.stop = drive.home / (uid() + ".stop")
 
     def resolve(self, path):
@@ -42,7 +41,15 @@ class Mount:
                 raise FileNotFoundError()
         return row
 
-    async def dispatch(
+    async def dispatch(self, op, id=None, path=None, **kwargs):
+        try:
+            return await self._request(op, id, path, **kwargs)
+        except Exception:
+            if id and op in ("resize", "write", "append", "flush", "close"):
+                self.d.interrupt(id)
+            raise
+
+    async def _request(
         self, op, id=None, path=None, offset=0, length=0, data=None, flag=False
     ):
         d = self.d
@@ -56,7 +63,12 @@ class Mount:
                     raise PermissionError()
                 id = await d.add(parent, name, flag)
                 if not flag:
-                    d.stage(id).touch(exist_ok=False)
+                    d.begin_write(id, "explorer")
+                    try:
+                        d.stage(id).touch(exist_ok=False)
+                    except OSError:
+                        d.interrupt(id)
+                        raise
             else:
                 await d.move(id, parent, name)
         if op in ("lookup", "open"):
@@ -81,6 +93,8 @@ class Mount:
                 del self.handles[id]
                 if row["state"] == "writing" and not row["deleted"]:
                     d.queue(id)
+                elif row["state"] == "writing":
+                    d.interrupt(id)
         if op in ("resize", "write", "append", "flush", "time"):
             if row["state"] != "writing":
                 if op in ("flush", "time"):
@@ -114,8 +128,6 @@ class Mount:
                 id,
             )
             return dict(**info(d.node(id)), data=str(length))
-        if op in ("rename", "create", "delete"):
-            self.dirty = True
         return info(row)
 
     async def serve(self):
@@ -155,10 +167,13 @@ class Mount:
             / "net10.0-windows"
             / "Drive.exe"
         )
-        if not exe.exists():
-            exe = Path(__file__).parent / "host" / "Drive.exe"
-        if not exe.exists():
-            exe = Path(__file__).parent / "build" / "host" / "Drive.exe"
+        for candidate in [
+            Path(__file__).parent / "host" / "Drive.exe",
+            Path(__file__).parent / "build" / "host" / "Drive.exe",
+        ]:
+            if candidate.exists():
+                exe = candidate
+                break
         self.stop.unlink(missing_ok=True)
         self.proc = subprocess.Popen(
             [

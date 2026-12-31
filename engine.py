@@ -6,11 +6,16 @@ import shutil
 import time
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from local import database, uid, validate
 
 BLOCK = 524288
+
+
+class IntegrityError(IOError):
+    pass
 
 
 def sha(data):
@@ -59,8 +64,16 @@ class Drive:
         self.limit = limit
         self.cache = cache
         self.lock = asyncio.Lock()
+        self.move_lock = asyncio.Lock()
         self.backup_lock = asyncio.Lock()
         self.reads = {}
+        self.run(
+            "update nodes set state='interrupted' where state in ('writing','importing')"
+        )
+        for row in self.db.execute(
+            "select id from nodes where state='interrupted'"
+        ).fetchall():
+            self.interrupt(row[0])
         self.run("update transfer_queue set status='queued' where status='active'")
 
     def run(self, sql, *args):
@@ -137,6 +150,10 @@ class Drive:
         return i
 
     async def move(self, i, parent, name):
+        async with self.move_lock:
+            await self._move(i, parent, name)
+
+    async def _move(self, i, parent, name):
         validate(name)
         item = self.node(i)
         p = self.node(parent)
@@ -148,10 +165,30 @@ class Drive:
             p = self.node(p["parent"]) if p["parent"] else None
         if item["parent"] != parent and self.node(parent)["channel"] != item["channel"]:
             raise ValueError("Cross-channel move requires verified copy")
-        self.run("update nodes set parent=?,name=? where id=?", parent, name, i)
-        if parent == "root" and item["dir"] and not item["encrypted"]:
+        if self.one(
+            "select 1 from nodes where parent=? and fold(name)=? and deleted is null and id!=?",
+            parent,
+            name.casefold(),
+            i,
+        ):
+            raise FileExistsError(name)
+        rename = parent == "root" and item["dir"] and not item["encrypted"]
+        if rename:
             await self.remote.rename(self.channel(item["channel"]), name)
-            self.run("update channels set title=? where id=?", name, item["channel"])
+        try:
+            with self.db:
+                self.db.execute(
+                    "update nodes set parent=?,name=? where id=?", (parent, name, i)
+                )
+                if rename:
+                    self.db.execute(
+                        "update channels set title=? where id=?",
+                        (name, item["channel"]),
+                    )
+        except Exception:
+            if rename:
+                await self.remote.rename(self.channel(item["channel"]), item["name"])
+            raise
 
     def recycle(self, i, restore=False):
         if i == "root":
@@ -163,13 +200,30 @@ class Drive:
     def stage(self, i):
         return self.home / "staging" / i
 
+    def interrupt(self, i):
+        path = self.stage(i)
+        size = path.stat().st_size if path.is_file() else 0
+        self.run(
+            "update nodes set state='interrupted',size=? where id=? and state in ('writing','importing','interrupted')",
+            size,
+            i,
+        )
+
+    def begin_write(self, i, kind, expected=None):
+        self.run("insert into journal values(?,?,?,?)", i, kind, expected, time.time())
+
     def queue(self, i):
+        with self.stage(i).open("r+b") as stream:
+            os.fsync(stream.fileno())
         info = self.stage(i).stat()
         with self.db:
-            self.db.execute(
-                "update nodes set size=?,modified=?,state='staged' where id=? and state='writing'",
+            updated = self.db.execute(
+                "update nodes set size=?,modified=?,state='staged' where id=? and state in ('writing','importing') and deleted is null",
                 (info.st_size, info.st_mtime, i),
             )
+            if not updated.rowcount:
+                raise ValueError("Not a closed write")
+            self.db.execute("delete from journal where id=?", (i,))
             self.db.execute(
                 "insert into transfer_queue values(?,'queued',0,0,null,?)",
                 (i, self.limit),
@@ -182,16 +236,39 @@ class Drive:
         ):
             raise OSError("Insufficient staging space")
         i = await self.add(parent, path.name)
-        await asyncio.to_thread(shutil.copy2, path, self.stage(i))
-        if await asyncio.to_thread(digest, path) != await asyncio.to_thread(
-            digest, self.stage(i)
-        ):
-            raise IOError("Source changed during import")
-        self.queue(i)
+        self.run("update nodes set state='importing' where id=?", i)
+        self.begin_write(i, "import", path.stat().st_size)
+        try:
+            await asyncio.to_thread(shutil.copy2, path, self.stage(i))
+            if await asyncio.to_thread(digest, path) != await asyncio.to_thread(
+                digest, self.stage(i)
+            ):
+                raise IOError("Source changed during import")
+            self.queue(i)
+        except BaseException:
+            self.interrupt(i)
+            raise
         return i
 
+    async def recover_copy(self, i, folder):
+        row = self.node(i)
+        if row["state"] != "interrupted":
+            raise ValueError()
+        dest = folder / (i + ".partial")
+
+        def copy():
+            with self.stage(i).open("rb") as src, dest.open("xb") as out:
+                shutil.copyfileobj(src, out)
+
+        await asyncio.to_thread(copy)
+        return dest
+
     async def process(self, i):
-        self.run("update transfer_queue set status='active',error=null where id=?", i)
+        if not self.run(
+            "update transfer_queue set status='active',error=null where id=? and status in ('queued','failed')",
+            i,
+        ).rowcount:
+            return
         try:
             await self.upload(i)
         except Exception as e:
@@ -201,6 +278,32 @@ class Drive:
                 i,
             )
             raise
+
+    async def verify_part(self, item, part):
+        if hasattr(self.remote, "invalidate"):
+            self.remote.invalidate()
+        actual = hashlib.sha256()
+        hashes = json.loads(part["blocks"])
+        for b, (_, count) in enumerate(split(part["length"], BLOCK)):
+            data = await self.remote_block(item, part, b, count, hashes[b])
+            actual.update(data)
+        if actual.hexdigest() != part["hash"]:
+            raise IntegrityError("Part checksum mismatch")
+
+    async def verify_remote(self, i):
+        item = self.node(i)
+        if item["dir"] or item["state"] != "ready":
+            raise ValueError("Select a synchronized file")
+        size = 0
+        for part in self.db.execute(
+            "select * from file_parts where content=? order by n", (item["content"],)
+        ).fetchall():
+            if part["start"] != size:
+                raise IOError("Missing part")
+            await self.verify_part(item, part)
+            size += part["length"]
+        if size != item["size"]:
+            raise IOError("Incomplete remote file")
 
     async def upload(self, i):
         item = self.node(i)
@@ -213,7 +316,7 @@ class Drive:
             raise IOError("Staging changed")
         self.run("update nodes set hash=? where id=?", full, i)
         same = self.one(
-            "select content from nodes where state='ready' and size=? and hash=? and channel=? and encrypted=? and id!=?",
+            "select content,id from nodes where state='ready' and deleted is null and size=? and hash=? and channel=? and encrypted=? and id!=?",
             size,
             full,
             item["channel"],
@@ -227,16 +330,30 @@ class Drive:
             cap = cap // (BLOCK + 28) * BLOCK or cap - 28
         tmp = self.home / "temp" / i
         if same:
+            try:
+                await self.verify_remote(same["id"])
+            except (FileNotFoundError, InvalidTag, IntegrityError):
+                same = None
+        if same:
             self.run("update nodes set content=? where id=?", same[0], i)
         else:
+            self.run("update nodes set content=id,state='staged' where id=?", i)
+            item = self.node(i)
             for n, (start, length) in enumerate(split(size, cap)):
                 if (
                     self.one("select status from transfer_queue where id=?", i)[0]
                     != "active"
                 ):
                     return
-                if self.one("select msg from file_parts where content=? and n=?", i, n):
-                    continue
+                previous = self.one(
+                    "select * from file_parts where content=? and n=?", i, n
+                )
+                if previous:
+                    try:
+                        await self.verify_part(item, previous)
+                        continue
+                    except (FileNotFoundError, InvalidTag, IntegrityError):
+                        self.run("delete from file_parts where content=? and n=?", i, n)
                 check, blocks = await asyncio.to_thread(
                     prepare, src, tmp, start, length, cipher, i, n
                 )
@@ -271,11 +388,15 @@ class Drive:
                 "update transfer_queue set status='complete', progress=? where id=?",
                 (size, i),
             )
-        src.unlink(missing_ok=True)
+        try:
+            src.unlink(missing_ok=True)
+        except OSError:
+            pass  # Completion is already committed. Keep the redundant staging copy.
 
     async def backup(self):
         async with self.backup_lock:
             ch = await self.ensure("index", "SaboDrive_Index")
+            revision = self.one("select current from revisions")[0]
             data = {"version": 1}
             for table, where in [
                 ("channels", "1"),
@@ -299,6 +420,7 @@ class Drive:
             if blob != await self.remote.read(ch, msg, 0, len(blob)):
                 raise IOError("Index verification failed")
             path.replace(self.home / "snapshot.enc")
+            self.run("update revisions set saved=?", revision)
             return msg
 
     def restore(self, blob):
@@ -355,11 +477,14 @@ class Drive:
                     raise ValueError()
             if not self.node("root")["dir"]:
                 raise ValueError()
+            self.db.execute("update revisions set saved=current")
 
     def evict(self, limit):
         total = self.one(
             "select coalesce(sum(size),0) from cache_blocks where pinned=0"
         )[0]
+        if total <= limit:
+            return
         for key, size in self.db.execute(
             "select k,size from cache_blocks where pinned=0 order by used"
         ).fetchall():
@@ -382,34 +507,44 @@ class Drive:
             return await asyncio.shield(self.reads[key])
 
         async def fetch():
-            extra = 28 if item["encrypted"] else 0
             count = min(BLOCK, part["length"] - b * BLOCK)
-            data = await self.remote.read(
-                self.channel(item["channel"]),
-                part["msg"],
-                b * (BLOCK + extra),
-                count + extra,
-            )
-            if extra:
-                data = self.cipher.decrypt(
-                    data[:12], data[12:], f"{item['content']}:{part['n']}:{b}".encode()
-                )
-            if len(data) != count or sha(data) != expected:
-                raise IOError("Damaged remote block")
+            data = await self.remote_block(item, part, b, count, expected)
             if self.cache >= count:
-                path.write_bytes(data)
-                self.run(
-                    "insert or replace into cache_blocks values(?,?,?,0)",
-                    key,
-                    count,
-                    time.time(),
-                )
-                self.evict(self.cache)
+                try:
+                    self.store_cache(path, key, count, data)
+                except OSError:
+                    pass
             return data
 
         task = self.reads[key] = asyncio.create_task(fetch())
         task.add_done_callback(lambda _: self.reads.pop(key, None))
         return await asyncio.shield(task)
+
+    async def remote_block(self, item, part, b, count, expected):
+        extra = 28 if item["encrypted"] else 0
+        data = await self.remote.read(
+            self.channel(item["channel"]),
+            part["msg"],
+            b * (BLOCK + extra),
+            count + extra,
+        )
+        if extra:
+            data = self.cipher.decrypt(
+                data[:12], data[12:], f"{item['content']}:{part['n']}:{b}".encode()
+            )
+        if len(data) != count or sha(data) != expected:
+            raise IntegrityError("Damaged remote block")
+        return data
+
+    def store_cache(self, path, key, count, data):
+        path.write_bytes(data)
+        self.run(
+            "insert or replace into cache_blocks values(?,?,?,0)",
+            key,
+            count,
+            time.time(),
+        )
+        self.evict(self.cache)
 
     async def read(self, i, pos, count):
         item = self.node(i)
