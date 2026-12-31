@@ -74,7 +74,7 @@ def database(home):
     pragma synchronous=FULL;
     """)
     version = db.execute("pragma user_version").fetchone()[0]
-    if version > 3:
+    if version > 4:
         raise ValueError("Newer database format")
     if not version:
         db.executescript("""
@@ -117,6 +117,13 @@ def database(home):
         begin;
         create table edits(id text primary key references nodes,previous text unique references nodes,generation text unique);
         pragma user_version=3;
+        commit;
+        """)
+    if version < 4:
+        db.executescript("""
+        begin;
+        create table moves(destination text primary key references nodes,source text references nodes,content text,parent text,name text);
+        pragma user_version=4;
         commit;
         """)
     return db

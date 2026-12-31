@@ -11,7 +11,7 @@ def test_window(tmp_path):
     asyncio.set_event_loop(loop)
 
     async def check():
-        w = Window(tmp_path)
+        w = Window(tmp_path / "profile")
         w.show()
         await w.start(None)
         await w.change("New folder", None, "Vacation")

@@ -4,7 +4,7 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, Qt, QUrl
+from PySide6.QtCore import QLockFile, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -123,16 +123,55 @@ class Window(QMainWindow):
         self.password = field(layout, "Two-step password if requested", True)
         row = QHBoxLayout()
         layout.addLayout(row)
-        button(row, "Send code", lambda: self.launch(self.send()))
-        button(row, "Sign in", lambda: self.launch(self.login()))
+        button(row, "Send code", lambda: self.authenticate(self.send))
+        button(row, "Resend", lambda: self.authenticate(self.resend))
+        button(row, "Sign in", lambda: self.authenticate(self.login))
         if (self.home / "account.enc").exists():
-            button(row, "Use saved session", lambda: self.launch(self.saved()))
-        button(layout, "Open local demo", lambda: self.launch(self.start(None)))
+            button(row, "Use saved session", lambda: self.authenticate(self.saved))
+        button(
+            layout,
+            "Open local demo",
+            lambda: self.authenticate(lambda: self.start(None)),
+        )
         layout.addWidget(self.notice)
         layout.addStretch()
         self.setCentralWidget(panel)
 
+    def authenticate(self, operation):
+        if getattr(self, "signing_in", False):
+            return
+        self.signing_in = True
+
+        async def run():
+            try:
+                await operation()
+            finally:
+                self.signing_in = False
+
+        self.launch(run())
+
+    async def resend(self):
+        if not self.remote or not self.remote.code or not self.remote.code.next_type:
+            self.notice.setText("Telegram has not offered a resend method.")
+            return
+        import math
+        import time
+
+        seconds = math.ceil(self.remote.next_code - time.monotonic())
+        if seconds > 0:
+            self.notice.setText(f"Resend available in {seconds} seconds.")
+            return
+        await self.remote.resend()
+        self.notice.setText("New code requested. Enter the latest code.")
+
     async def send(self):
+        if (
+            self.remote
+            and self.remote.code
+            and self.phone.text().strip() == self.remote.phone
+        ):
+            await self.resend()
+            return
         if self.remote:
             await self.remote.client.disconnect()
         self.remote = Telegram(
@@ -144,6 +183,9 @@ class Window(QMainWindow):
         self.notice.setText("Enter your code and select Sign in.")
 
     async def login(self):
+        if not self.remote or not self.remote.code:
+            self.notice.setText("Request a verification code first.")
+            return
         code, pw = self.code.text(), self.password.text()
         self.code.clear()
         self.password.clear()
@@ -155,6 +197,8 @@ class Window(QMainWindow):
         await self.start(self.remote)
 
     async def saved(self):
+        if self.remote:
+            await self.remote.client.disconnect()
         self.remote = Telegram(self.home / "account.enc")
         if not await self.remote.connect():
             raise PermissionError()
@@ -269,7 +313,28 @@ class Window(QMainWindow):
             self.notice.setText(
                 "Interrupted writes found. Open Recovery to save partial copies."
             )
+        self.updates = QTimer(self)
+        self.updates.timeout.connect(self.update_progress)
+        self.updates.start(750)
         self.worker = asyncio.create_task(self.work())
+
+    def update_progress(self):
+        if self.page != "Transfers":
+            return
+        for row in range(self.table.rowCount()):
+            cell = self.table.item(row, 0)
+            i = cell.data(Qt.UserRole)
+            if i in self.drive.progress:
+                status = self.drive.one(
+                    "select status,progress from transfer_queue where id=?", i
+                )
+                if status:
+                    self.table.item(row, 1).setText(str(status["progress"]))
+                    self.table.item(row, 3).setText(
+                        self.drive.progress[i]
+                        if status["status"] == "active"
+                        else status["status"]
+                    )
 
     def settings_dialog(self):
         label, ok = QInputDialog.getText(self, "Volume", "Drive label", text=self.label)
@@ -412,7 +477,15 @@ class Window(QMainWindow):
                 "Rename",
                 "Recycle",
             ],
-            "Transfers": ["Pause", "Resume", "Prioritize"],
+            "Transfers": [
+                "Pause",
+                "Resume",
+                "Cancel",
+                "Prioritize",
+                "Pause all",
+                "Resume all",
+                "Clear completed",
+            ],
             "Channels": [],
             "Recovery": ["Save partial copy", "Restore previous version"],
             "Recycle bin": ["Restore"],
@@ -422,9 +495,15 @@ class Window(QMainWindow):
             button(self.actions, label, lambda s=label: self.action(s))
         if name == "Files":
             menu = QMenu(self)
-            for action in ["Keep offline", "Release offline copy"]:
+            for action in [
+                "Keep offline",
+                "Release offline copy",
+                "Copy to folder",
+                "Move to folder",
+                "Import folder",
+            ]:
                 menu.addAction(action, lambda checked=False, a=action: self.action(a))
-            more = QPushButton("Offline")
+            more = QPushButton("More")
             more.setMenu(menu)
             self.actions.addWidget(more)
         button(self.actions, "Refresh", self.refresh)
@@ -508,6 +587,14 @@ class Window(QMainWindow):
 
     def action(self, s):
         i = self.selected()
+        if self.page == "Transfers":
+            if i or s in ("Pause all", "Resume all", "Clear completed"):
+                self.drive.control(s, None if s.endswith(" all") else i)
+                self.notice.setText(
+                    "Pause and cancel stop at part boundaries. Staging is retained. Resume restarts a cancelled transfer."
+                )
+                self.refresh()
+            return
         if s == "Up":
             self.parent_id = self.drive.node(self.parent_id)["parent"] or "root"
             self.show_page("Files")
@@ -519,6 +606,12 @@ class Window(QMainWindow):
             name, ok = QInputDialog.getText(self, s, "Name")
             if ok:
                 self.launch(self.change(s, i, name))
+        elif s == "Import folder":
+            path = QFileDialog.getExistingDirectory(self, "Import folder")
+            if path:
+                self.launch(self.imports([path], self.parent_id))
+        elif i and s in ("Copy to folder", "Move to folder"):
+            self.choose_destination(i, s)
         elif i and s == "Restore previous version":
             self.launch(self.restore_previous(i))
         elif i and s == "Save partial copy":
@@ -538,6 +631,35 @@ class Window(QMainWindow):
                 self.launch(self.drive.download(i, Path(folder) / item["name"]))
         elif i:
             self.launch(self.change(s, i, ""))
+
+    def choose_destination(self, i, s):
+        if self.drive.node(i)["dir"]:
+            self.notice.setText("Choose a synchronized file.")
+            return
+        paths = {}
+        stack = [("SaboDrive", "root")]
+        while stack:
+            path, folder = stack.pop()
+            paths[path] = folder
+            for row in self.drive.db.execute(
+                "select id,name from nodes where parent=? and dir=1 and deleted is null",
+                (folder,),
+            ):
+                stack.append((path + "/" + row["name"], row["id"]))
+        choice, ok = QInputDialog.getItem(
+            self, s, "Destination folder", sorted(paths), 0, False
+        )
+        if ok:
+            self.launch(self.copy_to(i, paths[choice], s == "Move to folder"))
+
+    async def copy_to(self, i, parent, move):
+        if not self.allowed():
+            return
+        await self.drive.copy_to(i, parent, move)
+        self.refresh()
+        self.notice.setText(
+            "Check Transfers for queued copies. Moves preserve the source until verification."
+        )
 
     async def offline(self, i, release):
         self.notice.setText("Updating offline copies…")
@@ -598,10 +720,19 @@ class Window(QMainWindow):
     async def imports(self, paths, parent):
         if not self.allowed():
             return
+        skipped = 0
         for path in paths:
-            if Path(path).is_file():
-                await self.drive.import_file(parent, Path(path))
+            if not path:
+                continue
+            entry = Path(path)
+            if not entry.is_absolute() or entry.resolve().is_relative_to(
+                self.home.resolve()
+            ):
+                raise PermissionError("Cannot import application data")
+            skipped += await self.drive.import_tree(parent, entry)
             self.refresh()
+        if skipped:
+            self.notice.setText(f"Skipped {skipped} links or temporary files.")
 
     async def work(self):
         next_attempt = 0
@@ -656,6 +787,7 @@ class Window(QMainWindow):
     async def exit_app(self, revoke=False):
         self.exiting = True
         if self.drive:
+            self.updates.stop()
             await self.mount.unmount()
             self.worker.cancel()
             await asyncio.gather(self.worker, return_exceptions=True)
@@ -675,7 +807,9 @@ class Window(QMainWindow):
 
 
 if __name__ == "__main__":
-    logging.getLogger("telethon").disabled = True
+    network_log = logging.getLogger("telethon")
+    network_log.addHandler(logging.NullHandler())
+    network_log.propagate = False
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     loop = QEventLoop(app)

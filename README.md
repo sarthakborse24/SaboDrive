@@ -37,7 +37,7 @@ dotnet publish drive -c Release -r win-x64 --self-contained true -o build/host
 | test_*.py | Offline pytest coverage |
 | build.ps1, setup.iss, requirements.txt | Windows build and pinned Python environment |
 
-SQLite nodes represent files and folders. Channel IDs and access hashes are stored separately. Parts reference shared content IDs. Exact duplicates within a channel and encryption boundary share storage. Recycle hides records while retaining remote content. No permanent remote deletion. Verified part rows survive retry. Pause takes effect between parts. A failed backup keeps staged data. Reads map offsets to parts and verify SHA-256 per 512 KiB block. AES-GCM uses independent random nonces with content and position as associated data. Encrypted parts reserve 28 bytes per block. Explorer reads use bounded adaptive read-ahead. Choose Offline → Keep offline for a local copy of a file or current folder contents. Release offline copy removes the pin. Pinned files and cache are local plaintext. Cache defaults to 5 GiB. Clear cache leaves staging intact.
+SQLite nodes represent files and folders. Channel IDs and access hashes are stored separately. Parts reference shared content IDs. Exact duplicates within a channel and encryption boundary share storage. Recycle hides records while retaining remote content. No permanent remote deletion. Verified part rows survive retry. Pause takes effect between parts. A failed backup keeps staged data. Reads map offsets to parts and verify SHA-256 per 512 KiB block. AES-GCM uses independent random nonces with content and position as associated data. Encrypted parts reserve 28 bytes per block. Explorer reads use bounded adaptive read-ahead. Choose More → Keep offline for a local copy of a file or current folder contents. Release offline copy removes the pin. Pinned files and cache are local plaintext. Cache defaults to 5 GiB. Clear cache leaves staging intact.
 
 ## Troubleshooting
 
@@ -64,3 +64,9 @@ $env:SABO_TEST_USER_ID = Read-Host "Dedicated test account numeric ID"
 $env:SABO_TELEGRAM_TEST = "create-private-test-channel"
 try { .\.venv\Scripts\python.exe -m pytest integration/test_telegram_live.py -q } finally { Remove-Item Env:SABO_TELEGRAM_TEST, Env:SABO_TEST_USER_ID }
 ```
+
+### Files and transfers
+
+More → Import folder imports a directory tree, including empty directories. Folder drops work too. Links, junctions and common Windows temporary files are skipped. Choose a synchronized file and More → Copy to folder or Move to folder. Cross-channel transfers stage and verify a copy before recycling the source. Moving an encrypted file into an unencrypted destination is blocked. If the source changes before verification the move retains the source.
+
+Pause and Cancel stop at part boundaries. Resume all resumes paused transfers only. Select a cancelled or failed row and click Resume to retry it. Staging stays on disk. Clear completed removes queue history only. The upload rate and time remaining refer to the current Telegram part and exclude verification and index backup.

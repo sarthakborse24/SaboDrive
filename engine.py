@@ -69,6 +69,7 @@ class Drive:
         self.lock = asyncio.Lock()
         self.move_lock = asyncio.Lock()
         self.backup_lock = asyncio.Lock()
+        self.progress = {}
         self.reads = {}
         self.pin_lock = asyncio.Lock()
         self.edit_lock = asyncio.Lock()
@@ -311,6 +312,99 @@ class Drive:
                 (i, self.limit),
             )
 
+    async def copy_to(self, i, parent, move=False):
+        source = self.node(i)
+        target = self.node(parent)
+        if source["deleted"] or source["dir"] or source["state"] != "ready":
+            raise ValueError("Select a synchronized file")
+        if source["encrypted"] and not target["encrypted"]:
+            raise PermissionError("Encrypted files require an encrypted destination")
+        if move and target["channel"] == source["channel"]:
+            await self.move(i, parent, source["name"])
+            return i
+        if (
+            shutil.disk_usage(self.home).free
+            < source["size"] + min(source["size"], self.limit) + 1048576
+        ):
+            raise OSError("Insufficient space for verified copy")
+        new = await self.add(parent, source["name"])
+        self.run("update nodes set state='importing' where id=?", new)
+        self.begin_write(new, "move" if move else "copy", source["size"])
+        try:
+            await self.download(i, self.stage(new))
+            if self.node(i)["content"] != source["content"]:
+                raise IOError("Source changed")
+            if move:
+                self.run(
+                    "insert into moves values(?,?,?,?,?)",
+                    new,
+                    i,
+                    source["content"],
+                    source["parent"],
+                    source["name"],
+                )
+            self.queue(new)
+        except BaseException:
+            self.interrupt(new)
+            raise
+        return new
+
+    def visible(self, i):
+        while i:
+            row = self.node(i)
+            if row["deleted"] is not None:
+                return False
+            i = row["parent"]
+        return True
+
+    def finish_move(self, i):
+        pending = self.one("select * from moves where destination=?", i)
+        if not pending:
+            return
+        # A move becomes a copy if the source has changed or the destination
+        # was recycled during upload. Never destroy remote messages here.
+        if self.visible(i) and self.visible(pending["source"]):
+            self.db.execute(
+                """update nodes set deleted=? where id=? and state='ready'
+                and content=? and parent=? and name=? and deleted is null""",
+                (
+                    time.time(),
+                    pending["source"],
+                    pending["content"],
+                    pending["parent"],
+                    pending["name"],
+                ),
+            )
+        self.db.execute("delete from moves where destination=?", (i,))
+
+    async def import_tree(self, parent, path):
+        pending = [(parent, path)]
+        skipped = 0
+        while pending:
+            target, entry = pending.pop()
+            if entry.is_symlink() or entry.is_junction():
+                skipped += 1
+                continue
+            if entry.is_dir():
+                if (
+                    entry.resolve() == self.home.resolve()
+                    or self.home.resolve().is_relative_to(entry.resolve())
+                ):
+                    raise PermissionError("Refusing recursive profile import")
+                folder = await self.add(target, entry.name, True)
+                children = await asyncio.to_thread(lambda: list(entry.iterdir()))
+                pending.extend((folder, p) for p in reversed(children))
+            elif entry.is_file():
+                if entry.name.lower() in (
+                    "desktop.ini",
+                    "thumbs.db",
+                ) or entry.name.startswith("~$"):
+                    skipped += 1
+                    continue
+                await self.import_file(target, entry)
+            await asyncio.sleep(0)
+        return skipped
+
     async def import_file(self, parent, path):
         if (
             shutil.disk_usage(self.home).free
@@ -345,6 +439,35 @@ class Drive:
         await asyncio.to_thread(copy)
         return dest
 
+    def control(self, action, i=None):
+        if action == "Clear completed":
+            self.run("delete from transfer_queue where status='complete'")
+            return
+        if action == "Prioritize":
+            self.run("update transfer_queue set priority=priority+1 where id=?", i)
+            return
+        changes = {
+            "Pause": ("paused", ("active", "queued")),
+            "Resume": ("queued", ("paused", "failed", "cancelled")),
+            "Cancel": ("cancelled", ("active", "queued", "failed", "paused")),
+        }
+        status, allowed = changes[action.removesuffix(" all")]
+        if not action.endswith(" all") and not i:
+            raise ValueError()
+        if action == "Resume all":
+            allowed = ("paused",)
+        args = [status, *allowed]
+        where = "status in (" + ",".join("?" for _ in allowed) + ")"
+        if i:
+            where += " and id=?"
+            args.append(i)
+        self.run(f"update transfer_queue set status=? where {where}", *args)
+
+    def active(self, i):
+        return (
+            self.one("select status from transfer_queue where id=?", i)[0] == "active"
+        )
+
     async def process(self, i):
         if not self.run(
             "update transfer_queue set status='active',error=null where id=? and status in ('queued','failed')",
@@ -352,14 +475,20 @@ class Drive:
         ).rowcount:
             return
         try:
+            self.progress[i] = "Hashing"
             await self.upload(i)
         except Exception as e:
             self.run(
-                "update transfer_queue set status='failed',error=? where id=?",
+                "update transfer_queue set status='failed',error=? where id=? and status='active'",
                 type(e).__name__,
                 i,
             )
             raise
+
+        finally:
+            self.progress.pop(i, None)
+            if hasattr(self.remote, "on_upload"):
+                self.remote.on_upload = None
 
     async def verify_part(self, item, part):
         if hasattr(self.remote, "invalidate"):
@@ -396,6 +525,8 @@ class Drive:
         full = await asyncio.to_thread(digest, src)
         if item["hash"] and item["hash"] != full:
             raise IOError("Staging changed")
+        if not self.active(i):
+            return
         self.run("update nodes set hash=? where id=?", full, i)
         same = self.one(
             "select content,id from nodes where state='ready' and deleted is null and size=? and hash=? and channel=? and encrypted=? and id!=?",
@@ -444,6 +575,8 @@ class Drive:
                             generation,
                             n,
                         )
+                part_label = f"{n + 1}/{(size + cap - 1) // cap}"
+                self.progress[i] = f"Preparing {part_label}"
                 check, blocks = await asyncio.to_thread(
                     prepare, src, tmp, start, length, cipher, generation, n
                 )
@@ -452,7 +585,24 @@ class Drive:
                     if cipher
                     else item["name"] + (f".part{n + 1:03}" if size > cap else "")
                 )
+                if not self.active(i):
+                    return
+                started = time.monotonic()
+
+                def report(done, total):
+                    rate = done / max(0.01, time.monotonic() - started)
+                    eta = int((total - done) / rate) if rate else 0
+                    self.progress[i] = (
+                        f"{part_label} · {done * 100 // max(1, total)}% · {rate / 1048576:.1f} MiB/s · {eta}s"
+                    )
+
+                if hasattr(self.remote, "on_upload"):
+                    self.remote.on_upload = report
+                self.progress[i] = f"Sending {part_label}"
                 msg = await self.remote.put(ch, tmp, name)
+                if hasattr(self.remote, "on_upload"):
+                    self.remote.on_upload = None
+                self.progress[i] = f"Verifying {part_label}"
                 actual = hashlib.sha256()
                 for pos, count in split(tmp.stat().st_size, BLOCK):
                     actual.update(await self.remote.read(ch, msg, pos, count))
@@ -468,13 +618,21 @@ class Drive:
                         (start + length, i),
                     )
                 tmp.unlink()
+        if not self.active(i):
+            return
         if full != await asyncio.to_thread(digest, src):
             raise IOError("Staging modified")
+        if not self.active(i):
+            return
+        self.progress[i] = "Backing up index"
         self.run("update nodes set state='verified' where id=?", i)
         await self.backup()
+        if not self.active(i):
+            return
         with self.db:
             self.db.execute("delete from edits where id=?", (i,))
             self.db.execute("update nodes set state='ready' where id=?", (i,))
+            self.finish_move(i)
             self.db.execute(
                 "update transfer_queue set status='complete', progress=? where id=?",
                 (size, i),
