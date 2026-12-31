@@ -29,6 +29,7 @@ from qasync import QEventLoop
 from telethon.errors import FloodWaitError
 
 from engine import Drive
+from keys import MAGIC, export_key, load_key
 from local import Mock, configure, load_secret, save_secret
 from mount import Mount
 from telegram_store import Telegram
@@ -182,6 +183,7 @@ class Window(QMainWindow):
         self.drive = Drive(
             root, tg or Mock(root / "mock"), bytes.fromhex(self.key), limit
         )
+        self.key = self.drive.key.hex()
         if tg:
             self.drive.run(
                 "insert or replace into accounts values(?,?,?)",
@@ -315,14 +317,38 @@ class Window(QMainWindow):
             "",
             "Recovery key (*.key)",
         )[0]
-        if path:
-            with open(path, "x") as f:
-                f.write(self.key)
-            self.saved_key = True
-            self.drive.run("insert or replace into settings values('exported',1)")
+        if not path:
+            return
+        first, ok = QInputDialog.getText(
+            self,
+            "Protect recovery key",
+            "New passphrase (12+ characters). Store it separately.",
+            QLineEdit.Password,
+        )
+        if not ok:
+            return
+        second, ok = QInputDialog.getText(
+            self, "Confirm passphrase", "Repeat recovery passphrase", QLineEdit.Password
+        )
+        if not ok:
+            return
+        if first != second or len(first) < 12:
             self.notice.setText(
-                "Keep this key private. Loss can permanently prevent recovery."
+                "Passphrases must match and contain at least 12 characters."
             )
+            return
+        self.launch(self.write_key(Path(path), first))
+
+    async def write_key(self, path, passphrase):
+        key = self.drive.key
+        await asyncio.to_thread(export_key, path, key, passphrase)
+        if self.drive.key != key:
+            raise ValueError("Profile changed")
+        self.saved_key = True
+        self.drive.run("insert or replace into settings values('exported',1)")
+        self.notice.setText(
+            "Encrypted key saved. Losing the file or passphrase can prevent recovery."
+        )
 
     def restore(self):
         key = QFileDialog.getOpenFileName(
@@ -333,23 +359,36 @@ class Window(QMainWindow):
         path = QFileDialog.getOpenFileName(
             self, "Encrypted snapshot", "", "Backup (*.enc)"
         )[0]
-        if path:
-            self.launch(self.load_backup(key, path))
-
-    async def load_backup(self, key, path):
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-        secret = Path(key).read_text().strip()
-        old = self.drive.cipher
-        self.drive.cipher = AESGCM(bytes.fromhex(secret))
+        if not path:
+            return
         try:
-            self.drive.restore(Path(path).read_bytes())
-        except Exception:
-            self.drive.cipher = old
-            raise
-        self.key = secret
-        save_secret(self.drive.home / "key.enc", secret)
+            with open(key, "rb") as f:
+                protected = f.read(len(MAGIC)) == MAGIC
+        except OSError:
+            self.notice.setText("Cannot read selected key.")
+            return
+        password = ""
+        if protected:
+            password, ok = QInputDialog.getText(
+                self, "Unlock key", "Recovery passphrase", QLineEdit.Password
+            )
+            if not ok:
+                return
+        self.launch(self.load_backup(Path(key), Path(path), password))
+
+    async def load_backup(self, key, path, password):
+        if self.mount.proc or path.stat().st_size > 256 * 1024**2:
+            raise ValueError()
+        secret = await asyncio.to_thread(load_key, key, password)
+        blob = await asyncio.to_thread(path.read_bytes)
+        self.drive.restore(blob, secret)
+        self.key = secret.hex()
+        self.saved_key = True
+        self.drive.run("insert or replace into settings values('exported',1)")
         self.refresh()
+        self.notice.setText(
+            "Index restored. Verify remote files before relying on this profile."
+        )
 
     async def backup(self):
         if not self.allowed():

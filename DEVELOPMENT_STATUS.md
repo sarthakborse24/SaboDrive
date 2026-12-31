@@ -33,3 +33,6 @@ PyInstaller built dist/SaboDrive/SaboDrive.exe with the self-contained host. The
 
 ## Recovery checkpoint
 22 offline tests passed. Schema v2 journals open writes and persists unsaved index changes. Interrupted staging stays local. Recovery saves an exclusive .partial copy. Resuming and deduplicating recheck verified parts without using cache. Verify checks synchronized files. Rename failures leave local titles intact. Test coverage includes simulated process loss, failed writes, concurrent backup mutations and a missing duplicate source. Real power loss, driver and Telegram tests remain outstanding.
+
+## Key protection checkpoint
+24 offline tests passed. New recovery exports require a passphrase. An authenticated snapshot and its DPAPI-protected key commit in one SQLite transaction. Tested wrong passphrases, altered envelopes, legacy import, malicious authenticated metadata and restart after restore. The app now rejects snapshots above 256 MiB. Test actual cross-machine recovery and implement bounded incremental snapshots before relying on large profiles.

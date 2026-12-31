@@ -9,7 +9,8 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from local import database, uid, validate
+from local import database, protect, uid, unprotect, validate
+from snapshot import validate_index
 
 BLOCK = 524288
 
@@ -60,7 +61,9 @@ class Drive:
         self.home = Path(home)
         self.db = database(self.home)
         self.remote = remote
-        self.cipher = AESGCM(key)
+        restored = self.one("select v from settings where k='restored_key'")
+        self.key = bytes.fromhex(unprotect(restored[0])) if restored else key
+        self.cipher = AESGCM(self.key)
         self.limit = limit
         self.cache = cache
         self.lock = asyncio.Lock()
@@ -423,15 +426,23 @@ class Drive:
             self.run("update revisions set saved=?", revision)
             return msg
 
-    def restore(self, blob):
+    def restore(self, blob, key=None):
         if self.one("select 1 from channels") or self.one(
             "select 1 from nodes where id!='root'"
         ):
             raise ValueError("Restore only into empty profile")
-        data = json.loads(self.cipher.decrypt(blob[:12], blob[12:], b"SaboDrive/v1"))
-        if data["version"] != 1:
+        if key is None:
+            key = self.key
+        if len(key) != 32 or len(blob) > 256 * 1024**2:
             raise ValueError()
+        cipher = AESGCM(key)
+        data = json.loads(cipher.decrypt(blob[:12], blob[12:], b"SaboDrive/v1"))
+        validate_index(data, BLOCK)
         with self.db:
+            self.db.execute(
+                "insert or replace into settings values('restored_key',?)",
+                (protect(key.hex()),),
+            )
             self.db.execute("pragma defer_foreign_keys=on")
             self.db.execute("delete from nodes")
             for table, width in [("channels", 5), ("nodes", 13), ("file_parts", 7)]:
@@ -478,6 +489,8 @@ class Drive:
             if not self.node("root")["dir"]:
                 raise ValueError()
             self.db.execute("update revisions set saved=current")
+        self.key = key
+        self.cipher = cipher
 
     def evict(self, limit):
         total = self.one(

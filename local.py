@@ -29,10 +29,18 @@ def validate(name):
     return name
 
 
-def save_secret(path, data):
-    raw = win32crypt.CryptProtectData(
+def protect(data):
+    return win32crypt.CryptProtectData(
         json.dumps(data).encode(), "SaboDrive", None, None, None, 1
     )
+
+
+def unprotect(blob):
+    return json.loads(win32crypt.CryptUnprotectData(blob, None, None, None, 1)[1])
+
+
+def save_secret(path, data):
+    raw = protect(data)
     tmp = path.with_suffix(".tmp")
     tmp.write_bytes(raw)
     tmp.replace(path)
