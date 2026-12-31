@@ -74,7 +74,7 @@ def database(home):
     pragma synchronous=FULL;
     """)
     version = db.execute("pragma user_version").fetchone()[0]
-    if version > 4:
+    if version > 5:
         raise ValueError("Newer database format")
     if not version:
         db.executescript("""
@@ -124,6 +124,14 @@ def database(home):
         begin;
         create table moves(destination text primary key references nodes,source text references nodes,content text,parent text,name text);
         pragma user_version=4;
+        commit;
+        """)
+    if version < 5:
+        db.executescript("""
+        begin;
+        create table inbox(channel text references channels,msg integer,name text,size integer,modified real,imported text references nodes,primary key(channel,msg));
+        create table cursors(channel text primary key references channels,last_msg integer);
+        pragma user_version=5;
         commit;
         """)
     return db

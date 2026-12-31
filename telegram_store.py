@@ -137,12 +137,35 @@ class Telegram:
             peer,
             upload,
             force_document=True,
+            caption="SaboDrive/v1",
+            parse_mode=None,
             attributes=[types.DocumentAttributeFilename(name)],
             allow_cache=False,
         )
         if not message.document or message.document.size != path.stat().st_size:
             raise OSError("Remote size mismatch")
         return message.id
+
+    @guarded
+    async def incoming(self, ch, after):
+        peer = await self.peer(ch)
+        rows = []
+        last = after
+        async for message in self.client.iter_messages(
+            peer, min_id=after, reverse=True, limit=100
+        ):
+            last = max(last, message.id)
+            if not message.document or message.message == "SaboDrive/v1":
+                continue
+            rows.append(
+                (
+                    message.id,
+                    message.file.name,
+                    message.document.size,
+                    message.date.timestamp(),
+                )
+            )
+        return last, rows
 
     def invalidate(self):
         self.last_message = None

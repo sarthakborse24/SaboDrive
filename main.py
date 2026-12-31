@@ -263,7 +263,10 @@ class Window(QMainWindow):
         side.addWidget(
             QLabel("  SABODRIVE\n\n  " + ("Telegram" if tg else "LOCAL DEMO"))
         )
-        for name in ["Files", "Transfers", "Channels", "Recovery", "Recycle bin"]:
+        pages = ["Files", "Transfers", "Channels", "Recovery", "Recycle bin"]
+        if tg:
+            pages.insert(3, "Inbox")
+        for name in pages:
             button(side, name, lambda n=name: self.show_page(n))
         side.addStretch()
         self.letter = QComboBox()
@@ -486,7 +489,8 @@ class Window(QMainWindow):
                 "Resume all",
                 "Clear completed",
             ],
-            "Channels": [],
+            "Channels": ["Scan for documents"] if self.remote else [],
+            "Inbox": ["Import document"],
             "Recovery": ["Save partial copy", "Restore previous version"],
             "Recycle bin": ["Restore"],
         }[name]:
@@ -532,6 +536,11 @@ class Window(QMainWindow):
             headers = ["Name", "Verified bytes", "Total", "Status", "Error"]
             rows = d.db.execute(
                 "select id,name,progress,size,status,error from transfer_queue join nodes using(id) order by priority desc"
+            )
+        elif self.page == "Inbox":
+            headers = ["Name", "Channel", "Bytes", "Message"]
+            rows = d.db.execute(
+                "select inbox.rowid,name,title,size,msg from inbox join channels on inbox.channel=channels.id where imported is null"
             )
         elif self.page == "Recovery":
             headers = ["Name", "Source", "Saved bytes", "Expected bytes"]
@@ -595,7 +604,11 @@ class Window(QMainWindow):
                 )
                 self.refresh()
             return
-        if s == "Up":
+        if i and s == "Scan for documents":
+            self.launch(self.scan(i))
+        elif i and s == "Import document":
+            self.launch(self.import_message(i))
+        elif s == "Up":
             self.parent_id = self.drive.node(self.parent_id)["parent"] or "root"
             self.show_page("Files")
         elif s == "Upload":
@@ -631,6 +644,23 @@ class Window(QMainWindow):
                 self.launch(self.drive.download(i, Path(folder) / item["name"]))
         elif i:
             self.launch(self.change(s, i, ""))
+
+    async def scan(self, i):
+        if not self.allowed():
+            return
+        count = await self.drive.scan(i)
+        self.show_page("Inbox")
+        self.notice.setText(
+            f"{count} new documents in this batch. Scan again for the next 100 messages."
+        )
+
+    async def import_message(self, i):
+        if not self.allowed():
+            return
+        self.notice.setText("Reading document to calculate checksums…")
+        await self.drive.import_message(i)
+        self.refresh()
+        self.notice.setText("Document linked and index verified.")
 
     def choose_destination(self, i, s):
         if self.drive.node(i)["dir"]:

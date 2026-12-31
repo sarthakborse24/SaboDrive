@@ -73,6 +73,7 @@ class Drive:
         self.reads = {}
         self.pin_lock = asyncio.Lock()
         self.edit_lock = asyncio.Lock()
+        self.inbox_lock = asyncio.Lock()
         self.ahead = {}
         self.sequence = {}
         self.run(
@@ -311,6 +312,104 @@ class Drive:
                 "insert into transfer_queue values(?,'queued',0,0,null,?)",
                 (i, self.limit),
             )
+
+    def inbox_parent(self, channel):
+        if channel == "index" or not self.channel(channel):
+            raise PermissionError()
+        folder = self.node(channel)
+        if not folder["dir"] or folder["encrypted"] or folder["deleted"]:
+            raise PermissionError("Select an unencrypted managed folder")
+        return folder
+
+    async def scan(self, channel):
+        async with self.inbox_lock:
+            self.inbox_parent(channel)
+            cursor = self.one("select last_msg from cursors where channel=?", channel)
+            after = cursor[0] if cursor else 0
+            last, rows = await self.remote.incoming(self.channel(channel), after)
+            added = 0
+            with self.db:
+                for msg, name, size, stamp in rows:
+                    if msg <= after or msg > last or size <= 0 or size > 4000000000:
+                        continue
+                    if self.one(
+                        "select 1 from nodes join file_parts using(content) where channel=? and msg=?",
+                        channel,
+                        msg,
+                    ):
+                        continue
+                    try:
+                        validate(name)
+                    except (ValueError, TypeError):
+                        name = f"Telegram-{msg}.bin"
+                    added += self.db.execute(
+                        "insert or ignore into inbox values(?,?,?,?,?,null)",
+                        (channel, msg, name, size, stamp),
+                    ).rowcount
+                self.db.execute(
+                    "insert or replace into cursors values(?,?)", (channel, last)
+                )
+            return added
+
+    async def import_message(self, rowid):
+        async with self.inbox_lock:
+            entry = self.one(
+                "select * from inbox where rowid=? and imported is null", rowid
+            )
+            if not entry:
+                raise FileNotFoundError()
+            channel = entry["channel"]
+            self.inbox_parent(channel)
+            ch = self.channel(channel)
+            await self.remote.peer(ch)
+            self.remote.invalidate()
+            hashes = []
+            digest = hashlib.sha256()
+            for pos, count in split(entry["size"], BLOCK):
+                block = await self.remote.read(ch, entry["msg"], pos, count)
+                if len(block) != count:
+                    raise IOError("Telegram document incomplete")
+                hashes.append(sha(block))
+                digest.update(block)
+            self.inbox_parent(channel)
+            i = uid()
+            name = entry["name"]
+            if self.one(
+                "select 1 from nodes where parent=? and fold(name)=? and deleted is null",
+                channel,
+                name.casefold(),
+            ):
+                suffix = Path(name).suffix
+                name = "Telegram-" + i[:16] + (suffix if len(suffix) < 32 else "")
+            with self.db:
+                self.db.execute(
+                    "insert into nodes values(?,?,?,0,?,?,?,null,0,'ready',?,?,?)",
+                    (
+                        i,
+                        channel,
+                        name,
+                        channel,
+                        entry["modified"],
+                        entry["modified"],
+                        entry["size"],
+                        digest.hexdigest(),
+                        i,
+                    ),
+                )
+                self.db.execute(
+                    "insert into file_parts values(?,0,0,?,?,?,?)",
+                    (
+                        i,
+                        entry["size"],
+                        entry["msg"],
+                        digest.hexdigest(),
+                        json.dumps(hashes),
+                    ),
+                )
+                self.db.execute("update inbox set imported=? where rowid=?", (i, rowid))
+                self.db.execute("update revisions set current=current+1")
+            await self.backup()
+            return i
 
     async def copy_to(self, i, parent, move=False):
         source = self.node(i)
