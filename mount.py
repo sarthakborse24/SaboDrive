@@ -45,7 +45,14 @@ class Mount:
         try:
             return await self._request(op, id, path, **kwargs)
         except Exception:
-            if id and op in ("resize", "write", "append", "flush", "close"):
+            if id and op in (
+                "overwrite",
+                "resize",
+                "write",
+                "append",
+                "flush",
+                "close",
+            ):
                 self.d.interrupt(id)
             raise
 
@@ -80,7 +87,7 @@ class Mount:
             return dict(items=[info(x) for x in d.children(id)])
         if op == "read":
             return dict(
-                data=base64.b64encode(await d.read(id, offset, length)).decode()
+                data=base64.b64encode(await d.stream(id, offset, length)).decode()
             )
         if op in ("check", "delete"):
             if d.children(id):
@@ -91,11 +98,21 @@ class Mount:
             self.handles[id] -= 1
             if self.handles[id] == 0:
                 del self.handles[id]
+                d.stop_reading(id)
                 if row["state"] == "writing" and not row["deleted"]:
                     d.queue(id)
                 elif row["state"] == "writing":
                     d.interrupt(id)
+        if op == "overwrite":
+            op = "resize"
+            offset = 0
+            flag = False
         if op in ("resize", "write", "append", "flush", "time"):
+            if row["state"] == "ready" and op in ("write", "append", "resize"):
+                if op == "resize" and flag and offset >= row["size"]:
+                    return info(row)
+                await d.edit(id, truncate=op == "resize" and offset == 0)
+                row = d.node(id)
             if row["state"] != "writing":
                 if op in ("flush", "time"):
                     return info(row)

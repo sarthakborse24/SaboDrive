@@ -70,6 +70,10 @@ class Drive:
         self.move_lock = asyncio.Lock()
         self.backup_lock = asyncio.Lock()
         self.reads = {}
+        self.pin_lock = asyncio.Lock()
+        self.edit_lock = asyncio.Lock()
+        self.ahead = {}
+        self.sequence = {}
         self.run(
             "update nodes set state='interrupted' where state in ('writing','importing')"
         )
@@ -193,9 +197,84 @@ class Drive:
                 await self.remote.rename(self.channel(item["channel"]), item["name"])
             raise
 
+    async def edit(self, i, truncate=False):
+        async with self.edit_lock, self.pin_lock:
+            row = self.node(i)
+            if row["state"] != "ready" or row["dir"] or row["deleted"]:
+                raise PermissionError()
+            if self.stage(i).exists():
+                raise FileExistsError("Existing staging copy")
+            if truncate:
+                self.stage(i).touch(exist_ok=False)
+            else:
+                if shutil.disk_usage(self.home).free < row["size"] + 1048576:
+                    raise OSError("Insufficient staging space")
+                await self.download(i, self.stage(i))
+            previous, generation = uid(), uid()
+            try:
+                with self.db:
+                    if tuple(self.node(i)) != tuple(row):
+                        raise PermissionError("File changed during staging")
+                    self.db.execute(
+                        """insert into nodes select ?,parent,name,dir,channel,created,modified,?,encrypted,state,size,hash,content
+                        from nodes where id=?""",
+                        (previous, time.time(), i),
+                    )
+                    self.db.execute(
+                        "insert into edits values(?,?,?)", (i, previous, generation)
+                    )
+                    self.db.execute(
+                        "delete from transfer_queue where id=? and status='complete'",
+                        (i,),
+                    )
+                    self.db.execute(
+                        "insert into journal values(?,?,?,?)",
+                        (i, "edit", row["size"], time.time()),
+                    )
+                    self.db.execute(
+                        "update nodes set content=?,hash=null,state='writing',size=? where id=?",
+                        (generation, self.stage(i).stat().st_size, i),
+                    )
+            except Exception:
+                self.stage(i).unlink(missing_ok=True)
+                raise
+            pinned = self.home / "offline" / i
+            if pinned.exists():
+                pinned.rename(pinned.with_name(previous))
+
+    def restore_previous(self, i):
+        edit = self.one("select previous from edits where id=?", i)
+        row = self.node(i)
+        if not edit or row["state"] != "interrupted":
+            raise ValueError("No interrupted replacement")
+        # Preserve the interrupted UUID and its staging file for manual recovery.
+        with self.db:
+            self.db.execute("update nodes set deleted=? where id=?", (time.time(), i))
+            self.db.execute(
+                "update nodes set parent=?,name=?,deleted=null where id=?",
+                (row["parent"], row["name"], edit[0]),
+            )
+            self.db.execute("delete from edits where id=?", (i,))
+        return edit[0]
+
     def recycle(self, i, restore=False):
-        if i == "root":
+        if i == "root" or self.one("select 1 from edits where previous=?", i):
             raise PermissionError()
+        if restore:
+            row = self.node(i)
+            if self.one(
+                "select 1 from nodes where parent=? and fold(name)=? and deleted is null",
+                row["parent"],
+                row["name"].casefold(),
+            ):
+                suffix = Path(row["name"]).suffix
+                name = (
+                    f"Restored-{i[:12]}{suffix}"
+                    if len(suffix) < 100
+                    else f"Restored-{i[:12]}"
+                )
+                self.run("update nodes set name=?,deleted=null where id=?", name, i)
+                return
         self.run(
             "update nodes set deleted=? where id=?", None if restore else time.time(), i
         )
@@ -340,7 +419,11 @@ class Drive:
         if same:
             self.run("update nodes set content=? where id=?", same[0], i)
         else:
-            self.run("update nodes set content=id,state='staged' where id=?", i)
+            edit = self.one("select generation from edits where id=?", i)
+            generation = edit[0] if edit else i
+            self.run(
+                "update nodes set content=?,state='staged' where id=?", generation, i
+            )
             item = self.node(i)
             for n, (start, length) in enumerate(split(size, cap)):
                 if (
@@ -349,16 +432,20 @@ class Drive:
                 ):
                     return
                 previous = self.one(
-                    "select * from file_parts where content=? and n=?", i, n
+                    "select * from file_parts where content=? and n=?", generation, n
                 )
                 if previous:
                     try:
                         await self.verify_part(item, previous)
                         continue
                     except (FileNotFoundError, InvalidTag, IntegrityError):
-                        self.run("delete from file_parts where content=? and n=?", i, n)
+                        self.run(
+                            "delete from file_parts where content=? and n=?",
+                            generation,
+                            n,
+                        )
                 check, blocks = await asyncio.to_thread(
-                    prepare, src, tmp, start, length, cipher, i, n
+                    prepare, src, tmp, start, length, cipher, generation, n
                 )
                 name = (
                     uid() + ".bin"
@@ -374,7 +461,7 @@ class Drive:
                 with self.db:
                     self.db.execute(
                         "insert into file_parts values(?,?,?,?,?,?,?)",
-                        (i, n, start, length, msg, check, json.dumps(blocks)),
+                        (generation, n, start, length, msg, check, json.dumps(blocks)),
                     )
                     self.db.execute(
                         "update transfer_queue set progress=? where id=?",
@@ -386,6 +473,7 @@ class Drive:
         self.run("update nodes set state='verified' where id=?", i)
         await self.backup()
         with self.db:
+            self.db.execute("delete from edits where id=?", (i,))
             self.db.execute("update nodes set state='ready' where id=?", (i,))
             self.db.execute(
                 "update transfer_queue set status='complete', progress=? where id=?",
@@ -413,10 +501,29 @@ class Drive:
                     list(r)
                     for r in self.db.execute(f"select * from {table} where {where}")
                 ]
+            # Snapshots keep the previous synchronized version visible until
+            # every block of the replacement has passed remote verification.
+            pending = {
+                r["previous"]: r
+                for r in self.db.execute(
+                    "select edits.previous,nodes.* from edits join nodes using(id) where state!='verified'"
+                )
+            }
+            for record in data["nodes"]:
+                old = pending.get(record[0])
+                if old:
+                    record[0], record[1], record[2], record[7] = (
+                        old["id"],
+                        old["parent"],
+                        old["name"],
+                        old["deleted"],
+                    )
             nonce = os.urandom(12)
             blob = nonce + self.cipher.encrypt(
                 nonce, json.dumps(data).encode(), b"SaboDrive/v1"
             )
+            if len(blob) > 256 * 1024**2:
+                raise ValueError("Index exceeds restore limit")
             path = self.home / "temp" / "snapshot.enc"
             path.write_bytes(blob)
             msg = await self.remote.put(ch, path, "SaboDrive.enc")
@@ -511,6 +618,14 @@ class Drive:
         key = f"{item['content']}-{part['n']}-{b}"
         path = self.home / "cache" / key
         expected = json.loads(part["blocks"])[b]
+        pinned = self.home / "offline" / item["id"]
+        if pinned.is_file():
+            with pinned.open("rb") as f:
+                f.seek(part["start"] + b * BLOCK)
+                data = f.read(min(BLOCK, part["length"] - b * BLOCK))
+            if sha(data) == expected:
+                return data
+            pinned.rename(pinned.with_name(uid() + ".damaged"))
         if path.exists():
             data = path.read_bytes()
             if sha(data) == expected:
@@ -530,7 +645,13 @@ class Drive:
             return data
 
         task = self.reads[key] = asyncio.create_task(fetch())
-        task.add_done_callback(lambda _: self.reads.pop(key, None))
+
+        def finished(t):
+            self.reads.pop(key, None)
+            if not t.cancelled():
+                t.exception()
+
+        task.add_done_callback(finished)
         return await asyncio.shield(task)
 
     async def remote_block(self, item, part, b, count, expected):
@@ -585,6 +706,79 @@ class Drive:
             out.extend(data)
             pos += len(data)
         return bytes(out)
+
+    def stop_reading(self, i):
+        self.sequence.pop(i, None)
+        task = self.ahead.pop(i, None)
+        if task:
+            task.cancel()
+
+    async def stream(self, i, pos, count):
+        # A new seek invalidates queued read-ahead, while a shared in-flight block
+        # may still be needed by another reader.
+        last, window = self.sequence.get(i, (-1, 0))
+        if pos != last:
+            self.stop_reading(i)
+            window = 0
+        elif count:
+            window = min(4, window + 1)
+        result = await self.read(i, pos, count)
+        end = pos + len(result)
+        self.sequence[i] = (end, window)
+        item = self.node(i)
+        if (
+            window
+            and self.cache >= 2 * BLOCK
+            and item["state"] == "ready"
+            and i not in self.ahead
+            and end < item["size"]
+            and not (self.home / "offline" / i).is_file()
+        ):
+
+            async def fill():
+                try:
+                    for n in range(min(window, self.cache // BLOCK - 1)):
+                        offset = end + n * BLOCK
+                        if offset >= item["size"]:
+                            break
+                        await self.read(i, offset, min(BLOCK, item["size"] - offset))
+                        await asyncio.sleep(0)
+                except Exception:
+                    # Interactive reads report failures if the data is requested.
+                    return
+                finally:
+                    if self.ahead.get(i) is asyncio.current_task():
+                        self.ahead.pop(i, None)
+
+            self.ahead[i] = asyncio.create_task(fill())
+        return result
+
+    async def stop_reads(self):
+        pending = list(self.ahead.values()) + list(self.reads.values())
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        self.sequence.clear()
+
+    async def pin(self, i, release=False):
+        async with self.pin_lock:
+            queue = [i]
+            while queue:
+                current = queue.pop()
+                item = self.node(current)
+                if item["dir"]:
+                    queue.extend(row["id"] for row in self.children(current))
+                    continue
+                path = self.home / "offline" / current
+                if release:
+                    path.unlink(missing_ok=True)
+                elif item["state"] != "ready":
+                    raise ValueError("Transfer incomplete")
+                elif not path.exists():
+                    if shutil.disk_usage(self.home).free < item["size"] + 1048576:
+                        raise OSError("Insufficient offline space")
+                    await self.download(current, path)
+                await asyncio.sleep(0)
 
     async def download(self, i, path):
         if path.exists():

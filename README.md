@@ -37,13 +37,30 @@ dotnet publish drive -c Release -r win-x64 --self-contained true -o build/host
 | test_*.py | Offline pytest coverage |
 | build.ps1, setup.iss, requirements.txt | Windows build and pinned Python environment |
 
-SQLite nodes represent files and folders. Channel IDs and access hashes are stored separately. Parts reference shared content IDs. Exact duplicates within a channel and encryption boundary share storage. Recycle hides records while retaining remote content. No permanent remote deletion. Verified part rows survive retry. Pause takes effect between parts. A failed backup keeps staged data. Reads map offsets to parts and verify SHA-256 per 512 KiB block. AES-GCM uses independent random nonces with content and position as associated data. Encrypted parts reserve 28 bytes per block. Cache is local plaintext and defaults to 5 GiB. Clear cache leaves staging intact.
+SQLite nodes represent files and folders. Channel IDs and access hashes are stored separately. Parts reference shared content IDs. Exact duplicates within a channel and encryption boundary share storage. Recycle hides records while retaining remote content. No permanent remote deletion. Verified part rows survive retry. Pause takes effect between parts. A failed backup keeps staged data. Reads map offsets to parts and verify SHA-256 per 512 KiB block. AES-GCM uses independent random nonces with content and position as associated data. Encrypted parts reserve 28 bytes per block. Explorer reads use bounded adaptive read-ahead. Choose Offline → Keep offline for a local copy of a file or current folder contents. Release offline copy removes the pin. Pinned files and cache are local plaintext. Cache defaults to 5 GiB. Clear cache leaves staging intact.
 
 ## Troubleshooting
 
 - Profile files live under %LOCALAPPDATA%\SaboDrive. Never remove this directory while uploads are pending. Use Recovery to save interrupted writes as .partial copies for inspection. Do not assume the write finished.
-- If mounting fails, check WinFsp, the bundled host, and drive letter. Use the desktop file browser while investigating. Existing synchronized files are effectively read-only through Explorer.
+- If mounting fails, check WinFsp, the bundled host, and drive letter. Use the desktop file browser while investigating. Explorer edits stage a full verified copy unless overwriting from scratch. Recycle bin retains previous versions. For interrupted edits use Recovery → Restore previous version. Partial bytes are retained.
 - If a transfer fails, preserve the original, check connectivity, available disk space and channel privacy, then Resume. Leave enough free space for the full staging copy plus one part. Do not rename or share managed channels from Telegram.
 - See [security](SECURITY.md) and [remaining tasks](DEVELOPMENT_STATUS.md) before testing with personal data.
 
 Reference material used for integration includes [Telegram file API](https://core.telegram.org/api/files), [Telethon](https://docs.telethon.dev/en/stable/modules/client.html), [WinFsp](https://winfsp.dev/doc/WinFsp-Tutorial/), [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) and [cryptography AEAD](https://cryptography.io/en/latest/hazmat/primitives/aead/).
+
+## Optional integration tests
+
+Default pytest runs skip both live tests. Publish the host before running the offline suite to include the compiled pipe probe. For a real driver test in an isolated Windows test environment, install WinFsp and run the following. The test mounts a free letter using temporary mock storage and unmounts it on exit.
+
+```powershell
+$env:SABO_MOUNT_TEST = "temporary"
+try { .\.venv\Scripts\python.exe -m pytest integration/test_windows_live.py -q } finally { Remove-Item Env:SABO_MOUNT_TEST }
+```
+
+For the Telegram test, use a separate Windows profile with a dedicated test Telegram account. Sign in locally using SaboDrive and exit the app. This test creates one private test channel and uploads a random binary document. It leaves both in place for inspection. Never point it at a personal account.
+
+```powershell
+$env:SABO_TEST_USER_ID = Read-Host "Dedicated test account numeric ID"
+$env:SABO_TELEGRAM_TEST = "create-private-test-channel"
+try { .\.venv\Scripts\python.exe -m pytest integration/test_telegram_live.py -q } finally { Remove-Item Env:SABO_TELEGRAM_TEST, Env:SABO_TEST_USER_ID }
+```

@@ -57,7 +57,7 @@ class Window(QMainWindow):
         self.home = home
         self.log = configure(home)
         self.setWindowTitle("SaboDrive")
-        self.resize(1100, 680)
+        self.resize(1200, 780)
         self.setWindowIcon(self.style().standardIcon(QStyle.SP_DriveNetIcon))
         self.setStyleSheet("""
         QWidget { background:#0D1117; color:#e6edf3; font: 10pt 'Segoe UI'; }
@@ -70,6 +70,7 @@ class Window(QMainWindow):
         """)
         self.notice = QLabel("Choose a storage profile")
         self.notice.setObjectName("notice")
+        self.notice.setWordWrap(True)
         self.tasks = set()
         self.remote = None
         self.drive = None
@@ -413,12 +414,19 @@ class Window(QMainWindow):
             ],
             "Transfers": ["Pause", "Resume", "Prioritize"],
             "Channels": [],
-            "Recovery": ["Save partial copy"],
+            "Recovery": ["Save partial copy", "Restore previous version"],
             "Recycle bin": ["Restore"],
         }[name]:
             if label == "Encrypted folder" and self.parent_id != "root":
                 continue
             button(self.actions, label, lambda s=label: self.action(s))
+        if name == "Files":
+            menu = QMenu(self)
+            for action in ["Keep offline", "Release offline copy"]:
+                menu.addAction(action, lambda checked=False, a=action: self.action(a))
+            more = QPushButton("Offline")
+            more.setMenu(menu)
+            self.actions.addWidget(more)
         button(self.actions, "Refresh", self.refresh)
         self.refresh()
 
@@ -460,6 +468,7 @@ class Window(QMainWindow):
                 if self.page == "Files"
                 else d.db.execute("select * from nodes where deleted is not null")
             )
+            pinned = {file.name for file in (d.home / "offline").iterdir()}
             rows = [
                 (
                     x["id"],
@@ -467,7 +476,7 @@ class Window(QMainWindow):
                     ("Folder" if x["dir"] else "File")
                     + (" • AES" if x["encrypted"] else ""),
                     x["size"],
-                    x["state"],
+                    "Offline" if x["id"] in pinned else x["state"],
                 )
                 for x in items
             ]
@@ -510,10 +519,14 @@ class Window(QMainWindow):
             name, ok = QInputDialog.getText(self, s, "Name")
             if ok:
                 self.launch(self.change(s, i, name))
+        elif i and s == "Restore previous version":
+            self.launch(self.restore_previous(i))
         elif i and s == "Save partial copy":
             folder = QFileDialog.getExistingDirectory(self)
             if folder:
                 self.launch(self.recover(i, Path(folder)))
+        elif i and s in ("Keep offline", "Release offline copy"):
+            self.launch(self.offline(i, s == "Release offline copy"))
         elif i and s == "Verify":
             self.launch(self.check_file(i))
         elif i and s == "Download":
@@ -526,10 +539,24 @@ class Window(QMainWindow):
         elif i:
             self.launch(self.change(s, i, ""))
 
+    async def offline(self, i, release):
+        self.notice.setText("Updating offline copies…")
+        await self.drive.pin(i, release)
+        self.refresh()
+        self.notice.setText("Offline copies updated")
+
     async def check_file(self, i):
         self.notice.setText("Checking remote contents without cache…")
         await self.drive.verify_remote(i)
         self.notice.setText("Remote parts verified")
+
+    async def restore_previous(self, i):
+        self.drive.restore_previous(i)
+        self.refresh()
+        self.notice.setText(
+            "Previous version restored. Partial bytes retained in Recovery."
+        )
+        await self.backup()
 
     async def recover(self, i, folder):
         dest = await self.drive.recover_copy(i, folder)
@@ -632,6 +659,7 @@ class Window(QMainWindow):
             await self.mount.unmount()
             self.worker.cancel()
             await asyncio.gather(self.worker, return_exceptions=True)
+            await self.drive.stop_reads()
         if self.remote:
             if revoke:
                 await self.remote.client.log_out()

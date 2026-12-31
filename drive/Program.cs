@@ -62,12 +62,16 @@ class Volume : FileSystemBase {
     }
     public override int Read(object node,object desc,IntPtr buffer,ulong offset,uint len,out uint done){
         var bytes=Convert.FromBase64String(Call("read",node,null,offset,len).data);
+        if(bytes.Length>len)throw new InvalidDataException();
         Marshal.Copy(bytes,0,buffer,bytes.Length);done=(uint)bytes.Length;return done==0&&len>0?STATUS_END_OF_FILE:0;
     }
     public override int Write(object node,object desc,IntPtr buffer,ulong offset,uint len,bool append,bool constrained,out uint done,out FI info){
         var bytes=new byte[len];Marshal.Copy(buffer,bytes,0,bytes.Length);
         var row=Call(append?"append":"write",node,null,offset,len,bytes,constrained);
         info=row.Info;done=uint.Parse(row.data);return 0;
+    }
+    public override int Overwrite(object node,object desc,uint attrs,bool replace,ulong allocation,out FI info){
+        info=Call("overwrite",node).Info;return 0;
     }
     public override int SetFileSize(object node,object desc,ulong size,bool alloc,out FI info){
         info=Call("resize",node,null,size,flag:alloc).Info;return 0;
@@ -80,8 +84,37 @@ class Volume : FileSystemBase {
     public override void Cleanup(object node,object desc,string path,uint flags){if((flags&CleanupDelete)!=0)Call("delete",node);}
     public override void Close(object node,object desc){Call("close",node);}
     public override int Rename(object node,object desc,string path,string next,bool replace){Call("rename",node,next);return 0;}
+    // Exercise the same callbacks and stdio transport as a mounted volume,
+    // without loading the kernel driver or touching any user drive letter.
+    static int Probe(){
+        var volume=new Volume("Probe",1UL<<40);
+        const string path=@"\Trip\測試.bin";
+        volume.Create(@"\Trip",1,0,0,null,0,out var folder,out _,out _,out _);
+        volume.Create(path,0,0,0,null,0,out var file,out _,out _,out _);
+        var bytes=Enumerable.Range(0,65539).Select(x=>(byte)(x%251)).ToArray();
+        var ptr=Marshal.AllocHGlobal(bytes.Length);
+        try {
+            Marshal.Copy(bytes,0,ptr,bytes.Length);
+            volume.Write(file,null,ptr,0,(uint)bytes.Length,false,false,out var written,out var info);
+            if(written!=bytes.Length||info.FileSize!=written)return 2;
+            volume.Flush(file,null,out _);
+            volume.Rename(file,null,path,@"\Trip\renamed.bin",false);
+            volume.Close(file,null);
+            volume.Open(@"\trip\RENAMED.bin",0,0,out var reopened,out _,out _,out _);
+            volume.Read(reopened,null,ptr,234,16384,out var count);
+            var read=new byte[count];
+            Marshal.Copy(ptr,read,0,read.Length);
+            if(!bytes.Skip(234).Take(16384).SequenceEqual(read))return 3;
+            object context=null;
+            if(!volume.ReadDirectoryEntry(folder,null,null,null,ref context,out var name,out _)||name!="renamed.bin")return 4;
+            volume.Close(reopened,null);
+            volume.Close(folder,null);
+            return 0;
+        } finally { Marshal.FreeHGlobal(ptr); }
+    }
     static int Main(string[] args){
         Console.InputEncoding=Console.OutputEncoding=new System.Text.UTF8Encoding(false);
+        if(args.Length==1 && args[0]=="--probe")return Probe();
         using var host=new FileSystemHost(new Volume(args[1],ulong.Parse(args[2]))) {
             SectorSize=512,SectorsPerAllocationUnit=8,MaxComponentLength=255,CasePreservedNames=true,
             UnicodeOnDisk=true,FileSystemName="SaboDrive",FileInfoTimeout=1000
