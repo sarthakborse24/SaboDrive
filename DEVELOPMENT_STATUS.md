@@ -1,8 +1,6 @@
-# SaboDrive remaining tasks
-Checkpoint 1. SQLite schema, mock storage, DPAPI, Telethon transport and managed-channel guard implemented. Two offline tests passed. No live account access or WinFsp driver. Python 3.12 requires the .NET fallback here.
-- [ ] Integrate multipart queue, integrity, deduplication and staged recovery
-- [ ] Build WinFsp host and streaming cache
-- [ ] Connect desktop onboarding, file management, transfers and settings
-- [ ] Add encrypted snapshots, restore, versions and inbound sync
-- [ ] Exercise failure modes and package Windows app
-- [ ] Verify on actual Windows mounts and dedicated Telegram channels
+# Development status
+14 offline tests passed. Storage, encrypted snapshots, restore into empty profile, verified multipart queue, range cache, Telegram adapter and WinFsp host implemented. Host compiled, Python callbacks simulated only.
+- [ ] Desktop setup, transfer worker, browser, tray and packaging
+- [ ] Existing-file editing, locks, overwrite versions and cross-channel moves
+- [ ] Inbound sync, adaptive prefetch, recovery scanner, full settings
+- [ ] Live account and Windows driver testing, crash and security review
