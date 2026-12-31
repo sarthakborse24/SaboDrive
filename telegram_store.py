@@ -6,6 +6,7 @@ from local import load_secret, save_secret
 
 class Telegram:
     def __init__(self, path, credentials=None):
+        self.last_message = None
         self.path = path
         self.data = credentials or load_secret(path)
         self.client = TelegramClient(
@@ -95,14 +96,18 @@ class Telegram:
 
     async def read(self, ch, msg, start, count):
         peer = types.InputPeerChannel(ch["peer"], ch["token"])
-        message = await self.client.get_messages(peer, ids=msg)
+        if self.last_message and self.last_message[:2] == (ch["peer"], msg):
+            message = self.last_message[2]
+        else:
+            message = await self.client.get_messages(peer, ids=msg)
+            self.last_message = (ch["peer"], msg, message)
         if not message or not message.document:
             raise FileNotFoundError("Missing document")
         unit = 524288
         skip = start % unit
         buf = bytearray()
         async for block in self.client.iter_download(
-            message.media,
+            message,
             offset=start - skip,
             request_size=unit,
             limit=(skip + count + unit - 1) // unit,

@@ -27,6 +27,7 @@ class Mount:
         self.d = drive
         self.handles = Counter()
         self.proc = None
+        self.dirty = False
         self.stop = drive.home / (uid() + ".stop")
 
     def resolve(self, path):
@@ -113,6 +114,8 @@ class Mount:
                 id,
             )
             return dict(**info(d.node(id)), data=str(length))
+        if op in ("rename", "create", "delete"):
+            self.dirty = True
         return info(row)
 
     async def serve(self):
@@ -154,6 +157,8 @@ class Mount:
         )
         if not exe.exists():
             exe = Path(__file__).parent / "host" / "Drive.exe"
+        if not exe.exists():
+            exe = Path(__file__).parent / "build" / "host" / "Drive.exe"
         self.stop.unlink(missing_ok=True)
         self.proc = subprocess.Popen(
             [
